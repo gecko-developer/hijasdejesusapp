@@ -60,9 +60,9 @@ class FCMTokenService {
     }
   }
 
-  Future<void> linkRFIDCard(String rfidId) async {
+  Future<String> linkRFIDCard(String rfidId) async {
     // Delegate to RFIDService which enforces one card per user
-    await _rfidService.linkRFIDCard(rfidId);
+    return await _rfidService.linkRFIDCard(rfidId);
   }
 
   void listenForTokenRefresh() {

@@ -267,16 +267,7 @@ class _RFIDLinkScreenState extends State<RFIDLinkScreen> with WidgetsBindingObse
     }
   }
 
-  String _formatUID(String input) {
-    String formatted = input.trim().toUpperCase();
-    formatted = formatted.replaceAll(RegExp(r'[^A-F0-9]'), '');
-    
-    if (!formatted.startsWith('CARD_')) {
-      formatted = 'CARD_$formatted';
-    }
-    
-    return formatted;
-  }
+  // Auto-format helper removed; normalization is handled in the service layer.
 
   Future<void> _linkRFIDCard() async {
     if (_rfidController.text.trim().isEmpty) {
@@ -295,8 +286,13 @@ class _RFIDLinkScreenState extends State<RFIDLinkScreen> with WidgetsBindingObse
         _showMessage('RFID card updated successfully!', AppTheme.success500);
       } else {
         // Link new card
-        await _tokenService.linkRFIDCard(_rfidController.text.trim());
-        _showMessage('RFID card linked successfully!', AppTheme.success500);
+        final docId = await _tokenService.linkRFIDCard(_rfidController.text.trim());
+        if (docId.isNotEmpty) {
+          _showMessage('RFID card linked successfully! (id: $docId)', AppTheme.success500);
+        } else {
+          // Defensive: should not happen, but surface error
+          _showMessage('RFID card linked but no document id returned.', AppTheme.warning500);
+        }
       }
       
       setState(() {
@@ -1084,18 +1080,7 @@ class _RFIDLinkScreenState extends State<RFIDLinkScreen> with WidgetsBindingObse
                 labelText: _currentCard != null ? 'New RFID Card ID' : 'RFID Card ID',
                 hintText: 'F6:92:D6:05 or F692D605',
                 prefixIcon: Icon(Icons.credit_card),
-                suffixIcon: IconButton(
-                  icon: Icon(Icons.auto_fix_high),
-                  onPressed: () {
-                    if (_rfidController.text.isNotEmpty) {
-                      String formatted = _formatUID(_rfidController.text);
-                      setState(() {
-                        _rfidController.text = formatted;
-                      });
-                    }
-                  },
-                  tooltip: 'Auto Format',
-                ),
+                // Auto-format button removed by request
                 border: OutlineInputBorder(
                   borderRadius: AppTheme.radius8,
                 ),
@@ -1104,15 +1089,19 @@ class _RFIDLinkScreenState extends State<RFIDLinkScreen> with WidgetsBindingObse
               enabled: !_isLoading && !_isScanning,
               textCapitalization: TextCapitalization.characters,
               onChanged: (value) {
-                if (value.isNotEmpty && !value.startsWith('CARD_')) {
-                  final formatted = _formatUID(value);
-                  if (formatted != value) {
-                    setState(() {
-                      _rfidController.value = TextEditingValue(
-                        text: formatted,
-                        selection: TextSelection.collapsed(offset: formatted.length),
-                      );
-                    });
+                // Clean invalid characters while typing but do NOT force the CARD_ prefix.
+                // Preserve cursor position so users can delete past the underscore.
+                if (value.isNotEmpty) {
+                  final cleaned = value.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9_]'), '');
+                  if (cleaned != value) {
+                    final int pos = _rfidController.selection.baseOffset;
+                    int newOffset = pos;
+                    if (newOffset > cleaned.length) newOffset = cleaned.length;
+                    if (newOffset < 0) newOffset = 0;
+                    _rfidController.value = TextEditingValue(
+                      text: cleaned,
+                      selection: TextSelection.collapsed(offset: newOffset),
+                    );
                   }
                 }
               },

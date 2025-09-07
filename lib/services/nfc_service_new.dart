@@ -31,6 +31,9 @@ class NFCService {
       );
 
       if (tag.id.isNotEmpty) {
+        // Debug: log raw tag id so we can see unexpected formats (e.g. "CAD")
+        print('🔍 Raw NFC tag id: "${tag.id}"');
+
         // Format the UID according to your specification
         final formattedUID = _formatRFIDCard(tag.id);
         return formattedUID;
