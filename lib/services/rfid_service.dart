@@ -49,51 +49,65 @@ class RFIDService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
 
   /// 🔗 Link RFID card to current user (only one card per user)
-  Future<void> linkRFIDCard(String rfidId) async {
+  Future<String> linkRFIDCard(String rfidId) async {
     final user = _auth.currentUser;
     if (user == null) throw Exception('No authenticated user');
 
     try {
       final formattedRfidId = _formatRFIDId(rfidId);
       
-      // Check if user already has an RFID card linked
-      final userCardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('userId', isEqualTo: user.uid)
-          .get();
-
-      if (userCardQuery.docs.isNotEmpty) {
+      // Check if user already has an RFID card linked (in user_tokens doc)
+      final userDocRef = _firestore.collection('user_tokens').doc(user.uid);
+      final userDoc = await userDocRef.get();
+      final data = userDoc.data();
+      final rfidCardsRaw = data?['rfidCards'];
+      
+      // Safely handle rfidCards - it might not be an array
+      List<dynamic> rfidCards = [];
+      if (rfidCardsRaw is List) {
+        rfidCards = rfidCardsRaw;
+      } else if (rfidCardsRaw != null) {
+        print('⚠️ rfidCards is not a list, found: ${rfidCardsRaw.runtimeType}');
+        // If it's not a list, treat it as empty and we'll overwrite it
+      }
+      
+      if (rfidCards.isNotEmpty) {
         throw Exception('You already have an RFID card linked. Please unlink your current card first.');
       }
 
       // Check if this RFID card is already linked to another user
-      final cardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('rfidId', isEqualTo: formattedRfidId)
-          .get();
-
-      if (cardQuery.docs.isNotEmpty) {
-        final existingCard = RFIDCard.fromMap(cardQuery.docs.first.data(), cardQuery.docs.first.id);
-        if (existingCard.userId != user.uid) {
-          throw Exception('This RFID card is already linked to another user.');
-        } else {
-          throw Exception('This RFID card is already linked to your account.');
+      final allUserDocs = await _firestore.collection('user_tokens').get();
+      for (final doc in allUserDocs.docs) {
+        final docData = doc.data();
+        final cardsRaw = docData['rfidCards'];
+        List<dynamic> cards = [];
+        if (cardsRaw is List) {
+          cards = cardsRaw;
+        }
+        
+        for (final card in cards) {
+          if (card is Map && card['rfidId'] == formattedRfidId && doc.id != user.uid) {
+            throw Exception('This RFID card is already linked to another user.');
+          }
         }
       }
 
-      // Create new RFID card document
-      final rfidCard = RFIDCard(
-        id: '', // Will be set by Firestore
-        rfidId: formattedRfidId,
-        userId: user.uid,
-        userEmail: user.email ?? '',
-        linkedAt: DateTime.now(),
-        updatedAt: DateTime.now(),
-      );
+      // Create new RFID card entry
+      final rfidCard = {
+        'rfidId': formattedRfidId,
+        'userId': user.uid,
+        'userEmail': user.email ?? '',
+        'linkedAt': Timestamp.fromDate(DateTime.now()),
+        'updatedAt': Timestamp.fromDate(DateTime.now()),
+      };
 
-      await _firestore.collection('rfid_cards').add(rfidCard.toMap());
+      // Add to rfidCards array in user_tokens doc
+      await userDocRef.set({
+        'rfidCards': [rfidCard],
+      }, SetOptions(merge: true));
       
       print('✅ RFID card $formattedRfidId linked to user ${user.email}');
+      return formattedRfidId;
     } catch (e) {
       print('❌ Error linking RFID card: $e');
       rethrow;
@@ -106,19 +120,24 @@ class RFIDService {
     if (user == null) throw Exception('No authenticated user');
 
     try {
-      final userCardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('userId', isEqualTo: user.uid)
-          .get();
+      final userDocRef = _firestore.collection('user_tokens').doc(user.uid);
+      final userDoc = await userDocRef.get();
+      final data = userDoc.data();
+      final rfidCardsRaw = data?['rfidCards'];
+      
+      List<dynamic> rfidCards = [];
+      if (rfidCardsRaw is List) {
+        rfidCards = rfidCardsRaw;
+      }
 
-      if (userCardQuery.docs.isEmpty) {
+      if (rfidCards.isEmpty) {
         throw Exception('No RFID card is linked to your account.');
       }
 
-      // Delete the RFID card document
-      for (final doc in userCardQuery.docs) {
-        await doc.reference.delete();
-      }
+      // Remove all RFID cards from the array
+      await userDocRef.set({
+        'rfidCards': [],
+      }, SetOptions(merge: true));
 
       print('✅ RFID card unlinked from user ${user.email}');
     } catch (e) {
@@ -133,17 +152,44 @@ class RFIDService {
     if (user == null) return null;
 
     try {
-      final userCardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('userId', isEqualTo: user.uid)
-          .limit(1)
-          .get();
+      final userDoc = await _firestore.collection('user_tokens').doc(user.uid).get();
+      final data = userDoc.data();
+      final rfidCardsRaw = data?['rfidCards'];
+      
+      List<dynamic> rfidCards = [];
+      if (rfidCardsRaw is List) {
+        rfidCards = rfidCardsRaw;
+      }
 
-      if (userCardQuery.docs.isEmpty) return null;
+      if (rfidCards.isEmpty) return null;
 
-      return RFIDCard.fromMap(
-        userCardQuery.docs.first.data(),
-        userCardQuery.docs.first.id,
+      // Take the first card (assuming one per user)
+      final cardData = rfidCards.first;
+      // Support legacy entries where the array may contain a plain string
+      if (cardData is String) {
+        final rfidId = cardData;
+        return RFIDCard(
+          id: user.uid,
+          rfidId: rfidId,
+          userId: user.uid,
+          userEmail: user.email ?? '',
+          linkedAt: DateTime.now(),
+          updatedAt: DateTime.now(),
+        );
+      }
+
+      if (cardData is! Map<String, dynamic>) {
+        print('⚠️ RFID card data is not a map or string: ${cardData.runtimeType}');
+        return null;
+      }
+
+      return RFIDCard(
+        id: user.uid, // Use user uid as id since it's in user_tokens
+        rfidId: cardData['rfidId'] ?? '',
+        userId: cardData['userId'] ?? '',
+        userEmail: cardData['userEmail'] ?? '',
+        linkedAt: (cardData['linkedAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
+        updatedAt: (cardData['updatedAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
       );
     } catch (e) {
       print('❌ Error getting user RFID card: $e');
@@ -162,16 +208,29 @@ class RFIDService {
     try {
       final formattedRfidId = _formatRFIDId(rfidId);
       
-      final cardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('rfidId', isEqualTo: formattedRfidId)
-          .limit(1)
-          .get();
+      final allUserDocs = await _firestore.collection('user_tokens').get();
+      for (final doc in allUserDocs.docs) {
+        final docData = doc.data();
+        final cardsRaw = docData['rfidCards'];
+        List<dynamic> cards = [];
+        if (cardsRaw is List) {
+          cards = cardsRaw;
+        }
+        
+        for (final card in cards) {
+          String? candidateId;
+          if (card is String) {
+            candidateId = card;
+          } else if (card is Map && card['rfidId'] != null) {
+            candidateId = card['rfidId'];
+          }
 
-      if (cardQuery.docs.isEmpty) return null;
-
-      final rfidCard = RFIDCard.fromMap(cardQuery.docs.first.data(), cardQuery.docs.first.id);
-      return rfidCard.userId;
+          if (candidateId != null && candidateId == formattedRfidId) {
+            return doc.id; // Return the user id
+          }
+        }
+      }
+      return null;
     } catch (e) {
       print('❌ Error finding user by RFID card: $e');
       return null;
@@ -187,34 +246,57 @@ class RFIDService {
       final formattedRfidId = _formatRFIDId(newRfidId);
       
       // Check if the new RFID card is already linked to another user
-      final cardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('rfidId', isEqualTo: formattedRfidId)
-          .get();
+      final allUserDocs = await _firestore.collection('user_tokens').get();
+      for (final doc in allUserDocs.docs) {
+        final docData = doc.data();
+        final cardsRaw = docData['rfidCards'];
+        List<dynamic> cards = [];
+        if (cardsRaw is List) {
+          cards = cardsRaw;
+        }
+        for (final card in cards) {
+          String? candidateId;
+          if (card is String) candidateId = card;
+          else if (card is Map && card['rfidId'] != null) candidateId = card['rfidId'];
 
-      if (cardQuery.docs.isNotEmpty) {
-        final existingCard = RFIDCard.fromMap(cardQuery.docs.first.data(), cardQuery.docs.first.id);
-        if (existingCard.userId != user.uid) {
-          throw Exception('This RFID card is already linked to another user.');
+          if (candidateId != null && candidateId == formattedRfidId && doc.id != user.uid) {
+            throw Exception('This RFID card is already linked to another user.');
+          }
         }
       }
 
       // Get current user's RFID card
-      final userCardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('userId', isEqualTo: user.uid)
-          .get();
+      final userDocRef = _firestore.collection('user_tokens').doc(user.uid);
+      final userDoc = await userDocRef.get();
+      final data = userDoc.data();
+      final rfidCardsRaw = data?['rfidCards'];
+      
+      List<dynamic> rfidCards = [];
+      if (rfidCardsRaw is List) {
+        rfidCards = rfidCardsRaw;
+      }
 
-      if (userCardQuery.docs.isEmpty) {
+      if (rfidCards.isEmpty) {
         // No existing card, create new one
         await linkRFIDCard(newRfidId);
       } else {
-        // Update existing card
-        final docRef = userCardQuery.docs.first.reference;
-        await docRef.update({
+        // Update existing card in the array
+        final existingCard = rfidCards.first;
+        DateTime linkedAt = DateTime.now();
+        if (existingCard is Map && existingCard['linkedAt'] is Timestamp) {
+          linkedAt = (existingCard['linkedAt'] as Timestamp).toDate();
+        }
+        
+        final updatedCard = {
           'rfidId': formattedRfidId,
+          'userId': user.uid,
+          'userEmail': user.email ?? '',
+          'linkedAt': Timestamp.fromDate(linkedAt),
           'updatedAt': Timestamp.fromDate(DateTime.now()),
-        });
+        };
+        await userDocRef.set({
+          'rfidCards': [updatedCard], // Replace the array with updated card
+        }, SetOptions(merge: true));
       }
 
       print('✅ RFID card updated to $formattedRfidId for user ${user.email}');
@@ -230,14 +312,10 @@ class RFIDService {
     if (user == null) return;
 
     try {
-      final userCardQuery = await _firestore
-          .collection('rfid_cards')
-          .where('userId', isEqualTo: user.uid)
-          .get();
-
-      for (final doc in userCardQuery.docs) {
-        await doc.reference.delete();
-      }
+      final userDocRef = _firestore.collection('user_tokens').doc(user.uid);
+      await userDocRef.set({
+        'rfidCards': [],
+      }, SetOptions(merge: true));
 
       print('✅ All RFID data deleted for user ${user.email}');
     } catch (e) {
@@ -247,30 +325,58 @@ class RFIDService {
   }
 
   /// 🔧 Format RFID ID to consistent format
+  /// 🔧 Format RFID ID to consistent format
   String _formatRFIDId(String input) {
-    String formatted = input.trim().toUpperCase();
-    formatted = formatted.replaceAll(RegExp(r'[^A-F0-9]'), '');
-    
-    if (!formatted.startsWith('CARD_')) {
-      formatted = 'CARD_$formatted';
+    String s = input.trim().toUpperCase();
+
+    // If the input already contains the CARD_ prefix, clean only the suffix
+    if (s.startsWith('CARD_')) {
+      final suffix = s.substring(5);
+      final cleaned = suffix.replaceAll(RegExp(r'[^A-Z0-9]'), '');
+      return 'CARD_$cleaned';
     }
-    
-    return formatted;
+
+    // If input starts with 'CARD' without underscore, handle similarly
+    if (s.startsWith('CARD')) {
+      final suffix = s.substring(4);
+      final cleaned = suffix.replaceAll(RegExp(r'[^A-Z0-9]'), '');
+      return 'CARD_$cleaned';
+    }
+
+    // Normal path: clean whole input and add CARD_ prefix
+  final cleaned = s.replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    return 'CARD_$cleaned';
   }
 
   /// 📊 Get RFID card statistics (for admin)
   Future<Map<String, dynamic>> getRFIDCardStats() async {
     try {
-      final allCardsQuery = await _firestore.collection('rfid_cards').get();
+      final allUserDocs = await _firestore.collection('user_tokens').get();
+      int totalCards = 0;
+      int recentlyAdded = 0;
+      
+      for (final doc in allUserDocs.docs) {
+        final docData = doc.data();
+        final cardsRaw = docData['rfidCards'];
+        List<dynamic> cards = [];
+        if (cardsRaw is List) {
+          cards = cardsRaw;
+        }
+        
+        totalCards += cards.length;
+        for (final card in cards) {
+          if (card is Map) {
+            final linkedAt = (card['linkedAt'] as Timestamp?)?.toDate();
+            if (linkedAt != null && linkedAt.isAfter(DateTime.now().subtract(Duration(days: 7)))) {
+              recentlyAdded++;
+            }
+          }
+        }
+      }
       
       return {
-        'totalCards': allCardsQuery.docs.length,
-        'recentlyAdded': allCardsQuery.docs
-            .where((doc) {
-              final card = RFIDCard.fromMap(doc.data(), doc.id);
-              return card.linkedAt.isAfter(DateTime.now().subtract(Duration(days: 7)));
-            })
-            .length,
+        'totalCards': totalCards,
+        'recentlyAdded': recentlyAdded,
       };
     } catch (e) {
       print('❌ Error getting RFID stats: $e');
